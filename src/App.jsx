@@ -176,22 +176,35 @@ const gistApi = {
     return res.json();
   },
 
-  // Lit le contenu d'un gist
-  async read(token, gistId) {
-    const res = await fetch(`https://api.github.com/gists/${gistId}`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-      },
-    });
+  // Lit le contenu d'un gist. Avec `etag`, renvoie { notModified: true } s'il n'a pas changé.
+  // Au-delà de 1 Mo (justificatifs), l'API tronque le fichier : on lit alors sa version brute.
+  async read(token, gistId, etag) {
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+    };
+    if (etag) headers['If-None-Match'] = etag;
+    const res = await fetch(`https://api.github.com/gists/${gistId}`, { headers, cache: 'no-store' });
+    if (res.status === 304) return { notModified: true };
+    if (res.status === 401) throw new Error('Token invalide ou expiré');
     if (res.status === 404) throw new Error('Gist introuvable');
     if (!res.ok) throw new Error('Lecture du gist échouée');
     const data = await res.json();
     const file = data.files?.[GIST_FILENAME];
     if (!file) throw new Error(`Fichier "${GIST_FILENAME}" absent du gist`);
+    let text = file.content;
+    if (file.truncated || typeof text !== 'string') {
+      const raw = await fetch(file.raw_url, { cache: 'no-store' });
+      if (!raw.ok) throw new Error('Lecture du gist échouée');
+      text = await raw.text();
+    }
+    let content;
+    try { content = JSON.parse(text); } catch { throw new Error('Gist illisible'); }
+    if (!content || typeof content !== 'object') throw new Error('Gist illisible');
     return {
-      content: JSON.parse(file.content),
+      content,
       updatedAt: data.updated_at,
+      etag: res.headers.get('ETag') || null,
     };
   },
 
@@ -210,8 +223,10 @@ const gistApi = {
         },
       }),
     });
+    if (res.status === 401) throw new Error('Token invalide ou expiré');
     if (!res.ok) throw new Error('Sauvegarde sur gist échouée');
-    return res.json();
+    const data = await res.json();
+    return { ...data, etag: res.headers.get('ETag') || null };
   },
 
   // Cherche les gists existants de l'utilisateur qui correspondent à notre format
@@ -227,6 +242,234 @@ const gistApi = {
     return list.filter(g => g.files?.[GIST_FILENAME] && g.description === GIST_DESCRIPTION);
   },
 };
+
+// ============================================================
+// SYNCHRONISATION — copie sur l'appareil + fusion avec le Gist
+// ============================================================
+// Les données sont gardées sur l'appareil (IndexedDB) et, à chaque synchronisation,
+// fusionnées avec le Gist au lieu de l'écraser : un élément ne disparaît que s'il a été
+// supprimé (trace dans `supprimes`). Une lecture ratée ou un état vide au démarrage ne
+// peut donc plus effacer le Gist, et deux appareils ne s'écrasent plus.
+
+const hashStr = (str) => {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36);
+};
+
+// Empreinte d'un élément (mise en cache : les objets ne sont jamais modifiés sur place)
+const hashCache = new WeakMap();
+const hashOf = (v) => {
+  if (v === null || typeof v !== 'object') return hashStr(JSON.stringify(v === undefined ? null : v));
+  let h = hashCache.get(v);
+  if (h === undefined) { h = hashStr(JSON.stringify(v)); hashCache.set(v, h); }
+  return h;
+};
+
+// Clé de chaque élément d'une liste (id ; les doublons d'id sont numérotés)
+const keysOf = (list) => {
+  const seen = new Map();
+  return list.map(x => {
+    const k = x && x.id != null ? 'i:' + x.id : 'h:' + hashOf(x);
+    const n = (seen.get(k) || 0) + 1;
+    seen.set(k, n);
+    return n > 1 ? `${k}~${n}` : k;
+  });
+};
+
+const emptyDel = () => ({ tx: {}, cat: {}, aff: {} });
+const normDel = (d) => ({ tx: { ...(d?.tx || {}) }, cat: { ...(d?.cat || {}) }, aff: { ...(d?.aff || {}) } });
+// Suppressions : clé → date (positive = supprimé, négative = rétabli). La plus récente l'emporte.
+const mergeDelMap = (a = {}, b = {}) => {
+  const out = { ...a };
+  Object.entries(b).forEach(([k, v]) => { if (!(k in out) || Math.abs(v) > Math.abs(out[k])) out[k] = v; });
+  return out;
+};
+const pruneDel = (d) => {
+  const limite = Date.now() - 180 * 864e5;
+  const p = (m) => Object.fromEntries(Object.entries(m || {}).filter(([, v]) => Math.abs(v) >= limite));
+  return { tx: p(d.tx), cat: p(d.cat), aff: p(d.aff) };
+};
+
+const snapFromContent = (c) => ({
+  transactions: Array.isArray(c?.transactions) ? c.transactions : [],
+  categories: Array.isArray(c?.categories) ? c.categories : [],
+  affaires: c?.affaires && typeof c.affaires === 'object' && !Array.isArray(c.affaires) ? c.affaires : {},
+  supprimes: normDel(c?.supprimes),
+});
+
+const payloadOf = (snap) => ({
+  version: '1.0',
+  savedAt: new Date().toISOString(),
+  transactions: snap.transactions,
+  categories: snap.categories,
+  affaires: snap.affaires,
+  supprimes: snap.supprimes,
+});
+
+// Empreintes de ce qui est sur le Gist après la dernière synchro (fusion à trois voies)
+const baseOf = (snap) => {
+  const list = (arr) => { const ks = keysOf(arr); return Object.fromEntries(ks.map((k, i) => [k, hashOf(arr[i])])); };
+  return {
+    tx: list(snap.transactions),
+    cat: list(snap.categories),
+    aff: Object.fromEntries(Object.entries(snap.affaires).map(([k, v]) => [k, hashOf(v)])),
+  };
+};
+
+const fpOf = (snap) => {
+  const tk = keysOf(snap.transactions);
+  const ck = keysOf(snap.categories);
+  const tx = tk.map((k, i) => `${k}=${hashOf(snap.transactions[i])}`).sort().join(',');
+  const cat = ck.map((k, i) => `${k}=${hashOf(snap.categories[i])}`).join(',');
+  const aff = Object.keys(snap.affaires).sort().map(k => `${k}=${hashOf(snap.affaires[k])}`).join(',');
+  const d = snap.supprimes || {};
+  const dl = (m) => Object.keys(m || {}).sort().map(k => `${k}=${m[k]}`).join(',');
+  return hashStr([tx, cat, aff, dl(d.tx), dl(d.cat), dl(d.aff)].join('|'));
+};
+
+// Choisit la version d'un élément présent des deux côtés
+const pickVersion = (l, r, b, preferLocal) => {
+  const hl = hashOf(l), hr = hashOf(r);
+  if (hl === hr) return l;
+  if (b !== undefined) {
+    if (hl === b) return r; // modifié seulement sur le Gist
+    if (hr === b) return l; // modifié seulement ici
+  }
+  return preferLocal ? l : r;
+};
+
+const mergeList = (localArr, remoteArr, baseMap, del, preferLocal) => {
+  const lk = keysOf(localArr), rk = keysOf(remoteArr);
+  const L = new Map(lk.map((k, i) => [k, localArr[i]]));
+  const R = new Map(rk.map((k, i) => [k, remoteArr[i]]));
+  const out = [];
+  const seen = new Set();
+  [[lk, localArr], [rk, remoteArr]].forEach(([keys]) => keys.forEach(k => {
+    if (seen.has(k)) return;
+    seen.add(k);
+    if ((del[k] || 0) > 0) return;
+    const l = L.get(k), r = R.get(k);
+    const v = l !== undefined && r !== undefined ? pickVersion(l, r, baseMap ? baseMap[k] : undefined, preferLocal) : (l !== undefined ? l : r);
+    out.push(v);
+  }));
+  const same = out.length === localArr.length && out.every((x, i) => x === localArr[i]);
+  return same ? localArr : out;
+};
+
+const mergeObj = (lo, ro, baseMap, del, preferLocal) => {
+  const out = {};
+  Array.from(new Set([...Object.keys(lo), ...Object.keys(ro)])).forEach(k => {
+    if ((del[k] || 0) > 0) return;
+    const l = lo[k], r = ro[k];
+    out[k] = l !== undefined && r !== undefined ? pickVersion(l, r, baseMap ? baseMap[k] : undefined, preferLocal) : (l !== undefined ? l : r);
+  });
+  const keys = Object.keys(lo);
+  const same = keys.length === Object.keys(out).length && keys.every(k => out[k] === lo[k]);
+  return same ? lo : out;
+};
+
+// Fusion appareil + Gist. Sans base (premier contact), le Gist l'emporte en cas de conflit.
+const mergeSnapshots = (local, remote, base, defaultCategories) => {
+  const preferLocal = !!base;
+  const supprimes = {
+    tx: mergeDelMap(local.supprimes.tx, remote.supprimes.tx),
+    cat: mergeDelMap(local.supprimes.cat, remote.supprimes.cat),
+    aff: mergeDelMap(local.supprimes.aff, remote.supprimes.aff),
+  };
+  const categories = local.categories === defaultCategories && remote.categories.length
+    ? remote.categories
+    : mergeList(local.categories, remote.categories, base?.cat, supprimes.cat, preferLocal);
+  return {
+    transactions: mergeList(local.transactions, remote.transactions, base?.tx, supprimes.tx, preferLocal),
+    categories,
+    affaires: mergeObj(local.affaires, remote.affaires, base?.aff, supprimes.aff, preferLocal),
+    supprimes,
+  };
+};
+
+// Reporte sur l'état courant ce que la fusion a changé (before → after), sans écraser une
+// modification faite entre-temps sur l'appareil.
+const rebaseList = (cur, before, after) => {
+  if (cur === before) return after;
+  const bk = keysOf(before), ak = keysOf(after), ck = keysOf(cur);
+  const B = new Map(bk.map((k, i) => [k, before[i]]));
+  const A = new Map(ak.map((k, i) => [k, after[i]]));
+  const out = [];
+  const seen = new Set();
+  ck.forEach((k, i) => {
+    seen.add(k);
+    if (cur[i] !== B.get(k)) out.push(cur[i]);
+    else if (A.has(k)) out.push(A.get(k));
+  });
+  ak.forEach((k, i) => { if (!seen.has(k) && !B.has(k)) out.push(after[i]); });
+  return out;
+};
+const rebaseObj = (cur, before, after) => {
+  if (cur === before) return after;
+  const out = {};
+  Object.keys(cur).forEach(k => {
+    if (cur[k] !== before[k]) out[k] = cur[k];
+    else if (k in after) out[k] = after[k];
+  });
+  Object.keys(after).forEach(k => { if (!(k in out) && !(k in cur) && !(k in before)) out[k] = after[k]; });
+  return out;
+};
+
+// Copie des données sur l'appareil : IndexedDB (place suffisante pour les justificatifs),
+// localStorage en secours.
+const localStore = (() => {
+  const DB = 'finances', STORE = 'kv', KEY = 'etat', LS_KEY = 'finances_etat';
+  let dbPromise = null;
+  const open = () => {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      try {
+        if (typeof indexedDB === 'undefined') { reject(new Error('IndexedDB indisponible')); return; }
+        const req = indexedDB.open(DB, 1);
+        req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE); };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('IndexedDB bloquée'));
+      } catch (e) { reject(e); }
+    });
+    dbPromise.catch(() => { dbPromise = null; });
+    return dbPromise;
+  };
+  const run = async (mode, fn) => {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const t = db.transaction(STORE, mode);
+      const req = fn(t.objectStore(STORE));
+      t.oncomplete = () => resolve(req ? req.result : undefined);
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
+  };
+  return {
+    async load() {
+      try {
+        const v = await run('readonly', st => st.get(KEY));
+        if (v) return v;
+      } catch { /* secours ci-dessous */ }
+      try { const raw = window.localStorage.getItem(LS_KEY); return raw ? JSON.parse(raw) : null; } catch { return null; }
+    },
+    async save(value) {
+      try {
+        await run('readwrite', st => st.put(value, KEY));
+        try { window.localStorage.removeItem(LS_KEY); } catch { /* rien */ }
+        return true;
+      } catch { /* secours ci-dessous */ }
+      try { window.localStorage.setItem(LS_KEY, JSON.stringify(value)); return true; } catch { return false; }
+    },
+  };
+})();
 
 // ============================================================
 // Catégories par défaut
@@ -5597,8 +5840,6 @@ function AppInner() {
   const [syncStatus, setSyncStatus] = useState('idle'); // idle | loading | saving | saved | error
   const [syncError, setSyncError] = useState('');
   const [lastSyncAt, setLastSyncAt] = useState(null);
-  const initialLoadDoneRef = useRef(false);
-  const saveTimerRef = useRef(null);
 
   const isGistConnected = !!(gistToken && gistId);
 
@@ -5837,62 +6078,225 @@ function AppInner() {
   }, []);
 
 
-  // ===== Chargement initial depuis le gist au démarrage =====
+  // ===== Données gardées sur l'appareil =====
+  const [localReady, setLocalReady] = useState(false);
+  const localReadyRef = useRef(false);
+  const stateRef = useRef(null);
+  stateRef.current = { transactions, categories, affaires: projetsMeta };
+  const gistRef = useRef({ token: gistToken, id: gistId });
+  gistRef.current = { token: gistToken, id: gistId };
+  const delRef = useRef(emptyDel());      // suppressions à propager
+  const baseRef = useRef(null);           // empreintes du Gist à la dernière synchro
+  const baseFpRef = useRef(null);
+  const remoteAtRef = useRef(null);       // updated_at du Gist à la dernière synchro
+  const etagRef = useRef(null);
+
+  const snapshotLocal = () => ({ ...stateRef.current, supprimes: delRef.current });
+
+  const persistNow = useCallback(() => {
+    if (!localReadyRef.current) return;
+    const st = stateRef.current;
+    const vierge = st.transactions.length === 0 && st.categories === DEFAULT_CATEGORIES && !Object.keys(st.affaires).length;
+    if (vierge && !baseRef.current) return;
+    localStore.save({
+      v: 1,
+      savedAt: new Date().toISOString(),
+      transactions: st.transactions,
+      categories: st.categories,
+      affaires: st.affaires,
+      supprimes: delRef.current,
+      base: baseRef.current,
+      baseFp: baseFpRef.current,
+      remoteAt: remoteAtRef.current,
+      etag: etagRef.current,
+    });
+  }, []);
+
+  // Chargement de la copie locale au démarrage
   useEffect(() => {
-    if (!isGistConnected || initialLoadDoneRef.current) return;
-    initialLoadDoneRef.current = true;
-    let cancelled = false;
-    setSyncStatus('loading');
-    setSyncError('');
-    gistApi.read(gistToken, gistId)
-      .then(({ content, updatedAt }) => {
-        if (cancelled) return;
-        if (content?.transactions) setTransactions(content.transactions);
-        if (content?.categories) setCategories(content.categories);
-        setProjetsMeta(content?.affaires || {});
-        setLastSyncAt(updatedAt);
-        setSyncStatus('saved');
-      })
-      .catch(err => {
-        if (cancelled) return;
-        setSyncStatus('error');
-        setSyncError(err.message);
-      });
-    return () => { cancelled = true; };
+    let done = false;
+    const finish = (saved) => {
+      if (done) return;
+      done = true;
+      if (saved && typeof saved === 'object' && Array.isArray(saved.transactions)) {
+        const txs = saved.transactions;
+        // Une saisie faite avant la fin du chargement est conservée
+        setTransactions(prev => {
+          if (!prev.length) return txs;
+          const known = new Set(keysOf(txs));
+          const prevKeys = keysOf(prev);
+          return [...txs, ...prev.filter((t, i) => !known.has(prevKeys[i]))];
+        });
+        if (Array.isArray(saved.categories) && saved.categories.length) setCategories(saved.categories);
+        if (saved.affaires && typeof saved.affaires === 'object') setProjetsMeta(prev => ({ ...saved.affaires, ...prev }));
+        delRef.current = normDel(saved.supprimes);
+        baseRef.current = saved.base || null;
+        baseFpRef.current = saved.baseFp || null;
+        remoteAtRef.current = saved.remoteAt || null;
+        etagRef.current = saved.etag || null;
+        if (saved.remoteAt) setLastSyncAt(saved.remoteAt);
+      }
+      localReadyRef.current = true;
+      setLocalReady(true);
+    };
+    const timer = setTimeout(() => finish(null), 4000);
+    localStore.load().then(finish, () => finish(null)).finally(() => clearTimeout(timer));
+    return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ===== Sauvegarde auto debounced sur le gist (1.5s après dernière modif) =====
+  // Trace des suppressions (et des éléments rétablis) pour les propager aux autres appareils.
+  // Les changements venus du Gist ne comptent pas (prevKeysRef est recalé à chaque fusion).
+  const prevKeysRef = useRef(null);
+  const keySetsOf = (st) => ({
+    tx: new Set(keysOf(st.transactions)),
+    cat: new Set(keysOf(st.categories)),
+    aff: new Set(Object.keys(st.affaires)),
+  });
   useEffect(() => {
-    if (!isGistConnected) return;
-    if (!initialLoadDoneRef.current) return; // Ne pas écraser tant qu'on n'a pas chargé
-    if (syncStatus === 'loading') return;
+    if (!localReady) return;
+    const cur = keySetsOf({ transactions, categories, affaires: projetsMeta });
+    const prev = prevKeysRef.current;
+    prevKeysRef.current = cur;
+    if (!prev) return;
+    const now = Date.now();
+    let next = null;
+    ['tx', 'cat', 'aff'].forEach(sec => {
+      const d = delRef.current[sec];
+      prev[sec].forEach(k => {
+        if (!cur[sec].has(k) && !(d[k] > 0)) { next = next || normDel(delRef.current); next[sec][k] = now; }
+      });
+      cur[sec].forEach(k => {
+        if (!prev[sec].has(k) && d[k] > 0) { next = next || normDel(delRef.current); next[sec][k] = -now; }
+      });
+    });
+    if (next) delRef.current = next;
+  }, [localReady, transactions, categories, projetsMeta]);
 
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      setSyncStatus('saving');
-      const payload = {
-        version: '1.0',
-        savedAt: new Date().toISOString(),
-        transactions,
-        categories,
-        affaires: projetsMeta,
-      };
-      gistApi.update(gistToken, gistId, payload)
-        .then(data => {
-          setSyncStatus('saved');
-          setLastSyncAt(data.updated_at || new Date().toISOString());
-          setSyncError('');
-        })
-        .catch(err => {
-          setSyncStatus('error');
-          setSyncError(err.message);
-        });
-    }, 1500);
+  // ===== Synchronisation avec le Gist =====
+  const syncTimerRef = useRef(null);
+  const retryTimerRef = useRef(null);
+  const syncRunningRef = useRef(false);
+  const syncAgainRef = useRef(null);
+  const runSyncRef = useRef(null);
 
-    return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
+  const scheduleSync = useCallback((delay = 1500) => {
+    if (!gistRef.current.token || !gistRef.current.id) return;
+    clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = setTimeout(() => runSyncRef.current?.({}), delay);
+  }, []);
+
+  // Lit le Gist, fusionne avec l'appareil, puis envoie le résultat s'il diffère.
+  // force : lire le Gist même sans modification locale (lancement, retour sur l'app).
+  const runSync = useCallback(async ({ force = false } = {}) => {
+    const { token, id } = gistRef.current;
+    if (!token || !id || !localReadyRef.current) return;
+    if (syncRunningRef.current) {
+      syncAgainRef.current = { force: force || !!syncAgainRef.current?.force };
+      return;
+    }
+    if (!force && baseFpRef.current && fpOf(snapshotLocal()) === baseFpRef.current) return;
+    syncRunningRef.current = true;
+    clearTimeout(retryTimerRef.current);
+    if (!baseFpRef.current) setSyncStatus('loading');
+    try {
+      const remote = await gistApi.read(token, id, baseFpRef.current ? etagRef.current : null);
+      if (gistRef.current.id !== id) return;
+      const local = snapshotLocal();
+      let merged = local;
+      let remoteSnap = null;
+      // Réponse plus ancienne que la dernière écriture connue : on l'ignore
+      const perimee = !remote.notModified && remoteAtRef.current && remote.updatedAt
+        && Date.parse(remote.updatedAt) < Date.parse(remoteAtRef.current);
+      if (!remote.notModified && !perimee) {
+        remoteSnap = snapFromContent(remote.content);
+        merged = mergeSnapshots(local, remoteSnap, baseRef.current, DEFAULT_CATEGORIES);
+      }
+      merged = { ...merged, supprimes: pruneDel(merged.supprimes) };
+      delRef.current = merged.supprimes;
+      if (merged.transactions !== local.transactions) setTransactions(cur => rebaseList(cur, local.transactions, merged.transactions));
+      if (merged.categories !== local.categories) setCategories(cur => rebaseList(cur, local.categories, merged.categories));
+      if (merged.affaires !== local.affaires) setProjetsMeta(cur => rebaseObj(cur, local.affaires, merged.affaires));
+      stateRef.current = { transactions: merged.transactions, categories: merged.categories, affaires: merged.affaires };
+      prevKeysRef.current = keySetsOf(stateRef.current);
+
+      const mergedFp = fpOf(merged);
+      let remoteAt = remote.notModified || perimee ? remoteAtRef.current : remote.updatedAt;
+      let etag = remote.notModified ? etagRef.current : (remote.etag || null);
+      const aEnvoyer = remoteSnap ? mergedFp !== fpOf(remoteSnap) : mergedFp !== baseFpRef.current;
+      if (aEnvoyer) {
+        setSyncStatus('saving');
+        const res = await gistApi.update(token, id, payloadOf(merged));
+        if (gistRef.current.id !== id) return;
+        remoteAt = res.updated_at || new Date().toISOString();
+        etag = res.etag || null;
+      }
+      baseRef.current = baseOf(merged);
+      baseFpRef.current = mergedFp;
+      remoteAtRef.current = remoteAt;
+      etagRef.current = etag;
+      setLastSyncAt(remoteAt);
+      setSyncStatus('saved');
+      setSyncError('');
+      persistNow();
+    } catch (err) {
+      const horsLigne = (typeof navigator !== 'undefined' && navigator.onLine === false) || err instanceof TypeError;
+      setSyncStatus('error');
+      setSyncError(horsLigne ? 'Hors ligne' : err.message);
+      retryTimerRef.current = setTimeout(() => runSyncRef.current?.({ force: true }), 30000);
+    } finally {
+      syncRunningRef.current = false;
+      const again = syncAgainRef.current;
+      syncAgainRef.current = null;
+      if (again) setTimeout(() => runSyncRef.current?.(again), 0);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transactions, categories, projetsMeta, gistToken, gistId]);
+  }, [persistNow]);
+  runSyncRef.current = runSync;
+
+  // Chaque modification : copie locale immédiate, puis envoi sur le Gist 1,5 s après
+  const persistTimerRef = useRef(null);
+  useEffect(() => {
+    if (!localReady) return;
+    clearTimeout(persistTimerRef.current);
+    persistTimerRef.current = setTimeout(persistNow, 300);
+    scheduleSync(1500);
+  }, [localReady, transactions, categories, projetsMeta, persistNow, scheduleSync]);
+
+  // Au lancement et au retour sur l'app : récupère les modifications faites ailleurs
+  const lastPullRef = useRef(0);
+  useEffect(() => {
+    if (!localReady || !isGistConnected) return undefined;
+    const pull = (minGap = 0) => {
+      if (Date.now() - lastPullRef.current < minGap) return;
+      lastPullRef.current = Date.now();
+      runSync({ force: true });
+    };
+    pull();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') pull(15000);
+      else persistNow();
+    };
+    const onFocus = () => pull(15000);
+    const onOnline = () => pull();
+    const onHide = () => persistNow();
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('pagehide', onHide);
+    };
+  }, [localReady, isGistConnected, runSync, persistNow]);
+
+  useEffect(() => () => {
+    clearTimeout(syncTimerRef.current);
+    clearTimeout(retryTimerRef.current);
+    clearTimeout(persistTimerRef.current);
+  }, []);
 
   // ===== Actions Gist =====
   const connectGist = async (newToken) => {
@@ -5901,38 +6305,34 @@ function AppInner() {
     setSyncError('');
     try {
       const user = await gistApi.checkToken(newToken);
-      // Cherche un gist existant
+      // Cherche un gist existant : il sera fusionné avec les données de l'appareil
       const existing = await gistApi.findExisting(newToken);
+      baseRef.current = null;
+      baseFpRef.current = null;
+      remoteAtRef.current = null;
+      etagRef.current = null;
       let id;
       if (existing.length > 0) {
         id = existing[0].id;
-        // Charge depuis le gist existant
-        const { content, updatedAt } = await gistApi.read(newToken, id);
-        if (content?.transactions) setTransactions(content.transactions);
-        if (content?.categories) setCategories(content.categories);
-        setProjetsMeta(content?.affaires || {});
-        setLastSyncAt(updatedAt);
       } else {
-        // Crée un nouveau gist avec les données actuelles
-        const payload = {
-          version: '1.0',
-          savedAt: new Date().toISOString(),
-          transactions,
-          categories,
-          affaires: projetsMeta,
-        };
-        const created = await gistApi.create(newToken, payload);
+        const snap = snapshotLocal();
+        const created = await gistApi.create(newToken, payloadOf(snap));
         id = created.id;
+        baseRef.current = baseOf(snap);
+        baseFpRef.current = fpOf(snap);
+        remoteAtRef.current = created.updated_at;
         setLastSyncAt(created.updated_at);
       }
+      gistRef.current = { token: newToken, id };
       setGistToken(newToken);
       setGistId(id);
       setGistUser(user.login);
       writeLS('finances_gist_token', newToken);
       writeLS('finances_gist_id', id);
       writeLS('finances_gist_user', user.login);
-      initialLoadDoneRef.current = true;
-      setSyncStatus('saved');
+      lastPullRef.current = 0;
+      setSyncStatus(existing.length > 0 ? 'loading' : 'saved');
+      persistNow();
     } catch (err) {
       setSyncStatus('error');
       setSyncError(err.message);
@@ -5941,32 +6341,31 @@ function AppInner() {
   };
 
   const disconnectGist = () => {
+    clearTimeout(syncTimerRef.current);
+    clearTimeout(retryTimerRef.current);
+    gistRef.current = { token: '', id: '' };
     setGistToken('');
     setGistId('');
     setGistUser('');
     writeLS('finances_gist_token', '');
     writeLS('finances_gist_id', '');
     writeLS('finances_gist_user', '');
+    baseRef.current = null;
+    baseFpRef.current = null;
+    remoteAtRef.current = null;
+    etagRef.current = null;
+    setLastSyncAt(null);
     setSyncStatus('idle');
     setSyncError('');
-    initialLoadDoneRef.current = false;
+    persistNow();
   };
 
+  // « Recharger » : récupère le Gist et le fusionne, sans rien perdre de l'appareil
   const forceSyncFromGist = async () => {
     if (!isGistConnected) return;
-    setSyncStatus('loading');
-    setSyncError('');
-    try {
-      const { content, updatedAt } = await gistApi.read(gistToken, gistId);
-      if (content?.transactions) setTransactions(content.transactions);
-      if (content?.categories) setCategories(content.categories);
-        setProjetsMeta(content?.affaires || {});
-      setLastSyncAt(updatedAt);
-      setSyncStatus('saved');
-    } catch (err) {
-      setSyncStatus('error');
-      setSyncError(err.message);
-    }
+    lastPullRef.current = Date.now();
+    if (!syncRunningRef.current) setSyncStatus('loading');
+    await runSync({ force: true });
   };
 
   const addTransaction = (tx) => {
