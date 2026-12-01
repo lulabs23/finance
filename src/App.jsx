@@ -608,6 +608,206 @@ const isDuRegle = (tx) => (tx.type === 'revenu' ? tx.recu !== false : !!tx.rembo
 // HOOKS UTILITAIRES
 // ============================================================
 
+// Chargement d'un script à la demande (une seule fois)
+const loadScriptOnce = (src) => new Promise((resolve, reject) => {
+  if (typeof document === 'undefined') { reject(new Error('Document indisponible')); return; }
+  let script = document.querySelector(`script[data-src="${src}"]`);
+  if (script && script.dataset.loaded === 'true') { resolve(); return; }
+  if (script && script.dataset.failed === 'true') { script.remove(); script = null; }
+  if (!script) {
+    script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.dataset.src = src;
+    document.body.appendChild(script);
+  }
+  script.addEventListener('load', () => { script.dataset.loaded = 'true'; resolve(); }, { once: true });
+  script.addEventListener('error', () => { script.dataset.failed = 'true'; reject(new Error('Chargement impossible')); }, { once: true });
+});
+
+const isTouchDevice = () => typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+
+// ===== Note de frais en PDF (mobile : l'impression du navigateur n'y est pas fiable) =====
+const PDFLIB_SRC = 'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js';
+const WINANSI_EXTRA = '€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ';
+// Les polices standard du PDF n'acceptent que le jeu WinAnsi
+const pdfText = (str) => Array.from(String(str ?? '')
+  .replace(/[\u202f\u00a0\u2007\u2009]/g, ' ')
+  .replace(/→/g, '->').replace(/←/g, '<-').replace(/\u2212/g, '-')
+  .replace(/[\r\t]/g, ' '))
+  .filter(ch => {
+    const c = ch.codePointAt(0);
+    return (c >= 32 && c < 127) || (c >= 160 && c <= 255) || WINANSI_EXTRA.includes(ch);
+  })
+  .join('');
+
+// Image (data URL) → JPEG réduit, pour l'annexe
+const imageToJpeg = (dataUrl, max = 1800) => new Promise((resolve, reject) => {
+  const img = new Image();
+  img.onload = () => {
+    const ratio = Math.min(1, max / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(img.naturalWidth * ratio));
+    c.height = Math.max(1, Math.round(img.naturalHeight * ratio));
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    resolve(c.toDataURL('image/jpeg', 0.85));
+  };
+  img.onerror = () => reject(new Error('Image illisible'));
+  img.src = dataUrl;
+});
+
+const buildNotePdf = async (d) => {
+  const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
+  const pdf = await PDFDocument.create();
+  pdf.setTitle(`${d.numero} — ${d.objet}`);
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const W = 595.28, H = 841.89, M = 48;
+  const ink = rgb(0.110, 0.098, 0.090), soft = rgb(0.341, 0.325, 0.306), muted = rgb(0.471, 0.443, 0.424);
+  const line = rgb(0.906, 0.898, 0.894), head = rgb(0.980, 0.980, 0.976);
+  let page; let y;
+  const newPage = () => { page = pdf.addPage([W, H]); y = H - M; };
+  const widthOf = (str, size, f = font) => f.widthOfTextAtSize(pdfText(str), size);
+  const text = (str, x, yy, o = {}) => page.drawText(pdfText(str), { x, y: yy, size: o.size || 10, font: o.f || font, color: o.color || ink });
+  const right = (str, xr, yy, o = {}) => text(str, xr - widthOf(str, o.size || 10, o.f || font), yy, o);
+  const hline = (yy, th = 0.6, color = line, x1 = M, x2 = W - M) => page.drawLine({ start: { x: x1, y: yy }, end: { x: x2, y: yy }, thickness: th, color });
+  const wrap = (str, maxW, size, f = font) => {
+    const out = [];
+    String(str ?? '').split('\n').forEach(par => {
+      let cur = '';
+      pdfText(par).split(' ').forEach(word => {
+        let w = word;
+        while (widthOf(w, size, f) > maxW && w.length > 1) {
+          let cut = w.length - 1;
+          while (cut > 1 && widthOf(w.slice(0, cut), size, f) > maxW) cut -= 1;
+          if (cur) { out.push(cur); cur = ''; }
+          out.push(w.slice(0, cut));
+          w = w.slice(cut);
+        }
+        const test = cur ? `${cur} ${w}` : w;
+        if (widthOf(test, size, f) <= maxW) cur = test;
+        else { if (cur) out.push(cur); cur = w; }
+      });
+      out.push(cur);
+    });
+    return out.filter((l, i, arr) => l !== '' || (i > 0 && i < arr.length - 1));
+  };
+
+  // En-tête
+  newPage();
+  text(d.titre, M, y - 22, { size: 22, f: bold });
+  text(d.objet, M, y - 40, { size: 10.5, color: muted });
+  right(d.numero, W - M, y - 12, { size: 11, f: bold });
+  right(`Émise le ${d.dateEmission}`, W - M, y - 27, { size: 9.5, color: soft });
+  right(d.compte, W - M, y - 40, { size: 9.5, color: soft });
+  y -= 56;
+  hline(y, 1.5, ink);
+  y -= 26;
+
+  // Émetteur / destinataire
+  const colW = (W - 2 * M - 32) / 2;
+  const party = (label, nom, lignes, x) => {
+    let yy = y;
+    text(label.toUpperCase(), x, yy, { size: 7.5, color: muted });
+    yy -= 16;
+    wrap(nom || '—', colW, 11.5, bold).forEach(l => { text(l, x, yy, { size: 11.5, f: bold }); yy -= 14; });
+    lignes.filter(Boolean).forEach(bloc => wrap(bloc, colW, 10).forEach(l => { text(l, x, yy, { size: 10 }); yy -= 13; }));
+    return y - yy;
+  };
+  const h1 = party('Émetteur', d.emetteur.nom, [d.emetteur.adresse, d.emetteur.email], M);
+  const h2 = party('Destinataire', d.destinataire.nom, [d.destinataire.adresse], M + colW + 32);
+  y -= Math.max(h1, h2) + 22;
+
+  // Tableau
+  const xNum = M + 6, xDate = M + 28, xLib = M + 96;
+  const catW = 104, xCat = W - M - 92 - catW, libW = xCat - xLib - 12;
+  const tableHead = () => {
+    page.drawRectangle({ x: M, y: y - 22, width: W - 2 * M, height: 22, color: head });
+    hline(y - 22, 0.8, line);
+    const yy = y - 14.5;
+    text('#', xNum, yy, { size: 8.5, f: bold, color: muted });
+    text('Date', xDate, yy, { size: 8.5, f: bold, color: muted });
+    text('Libellé', xLib, yy, { size: 8.5, f: bold, color: muted });
+    text('Catégorie', xCat, yy, { size: 8.5, f: bold, color: muted });
+    right('Montant', W - M - 6, yy, { size: 8.5, f: bold, color: muted });
+    y -= 22;
+  };
+  tableHead();
+  const bas = M + 36;
+  d.rows.forEach((r, i) => {
+    const lib = wrap(r.libelle, libW, 10);
+    const notes = r.notes ? wrap(r.notes, libW, 8.5) : [];
+    const cats = wrap(r.cats || '', catW, 9);
+    const hRow = Math.max(lib.length * 13 + notes.length * 11, cats.length * 11.5) + 12;
+    if (y - hRow < bas) { newPage(); tableHead(); }
+    const top = y - 15;
+    text(String(i + 1), xNum, top, { size: 9.5, color: muted });
+    text(r.date, xDate, top, { size: 9.5 });
+    let yy = top;
+    lib.forEach(l => { text(l, xLib, yy, { size: 10 }); yy -= 13; });
+    notes.forEach(l => { text(l, xLib, yy + 1, { size: 8.5, color: muted }); yy -= 11; });
+    let yc = top;
+    cats.forEach(l => { text(l, xCat, yc, { size: 9, color: soft }); yc -= 11.5; });
+    right(r.montant, W - M - 6, top, { size: 10, f: bold });
+    y -= hRow;
+    hline(y, 0.5, line);
+  });
+  if (y - 34 < bas) { newPage(); }
+  hline(y, 1.2, ink);
+  y -= 20;
+  text(d.totalLabel, M + 6, y, { size: 11, f: bold });
+  right(d.total, W - M - 6, y, { size: 13, f: bold });
+  y -= 18;
+
+  // Signatures
+  if (y - 70 < bas) newPage();
+  y -= 46;
+  const sigW = (W - 2 * M - 48) / 2;
+  hline(y, 0.8, ink, M, M + sigW);
+  hline(y, 0.8, ink, M + sigW + 48, W - M);
+  text("Date et signature de l'émetteur", M, y - 13, { size: 8.5, color: soft });
+  text(d.signature, M + sigW + 48, y - 13, { size: 8.5, color: soft });
+
+  // Annexes : justificatifs en image
+  for (let k = 0; k < d.annexes.length; k += 1) {
+    const a = d.annexes[k];
+    try {
+      const jpg = await imageToJpeg(a.dataUrl);
+      const image = await pdf.embedJpg(jpg);
+      newPage();
+      text(`ANNEXE — JUSTIFICATIF N°${k + 1}`, M, y - 8, { size: 7.5, color: muted });
+      text(a.libelle, M, y - 24, { size: 12, f: bold });
+      text(`${a.date} · ${a.montant}`, M, y - 38, { size: 9.5, color: soft });
+      y -= 50;
+      hline(y, 0.6, line);
+      y -= 14;
+      const maxW = W - 2 * M, maxH = y - M - 30;
+      const sc = Math.min(maxW / image.width, maxH / image.height, 1);
+      const iw = image.width * sc, ih = image.height * sc;
+      page.drawImage(image, { x: M + (maxW - iw) / 2, y: y - ih, width: iw, height: ih });
+    } catch (e) {
+      console.warn('Justificatif non ajouté :', e);
+    }
+  }
+
+  // Pied de page
+  const pages = pdf.getPages();
+  pages.forEach((pg, i) => {
+    pg.drawText(pdfText('Document généré automatiquement'), { x: M, y: M - 22, size: 8, font, color: muted });
+    const lab = `Page ${i + 1} / ${pages.length}`;
+    pg.drawText(lab, { x: W - M - font.widthOfTextAtSize(lab, 8), y: M - 22, size: 8, font, color: muted });
+  });
+  return pdf.save();
+};
+
+// Icône « partager » (dessinée localement)
+const ShareIcon = (p) => (
+  <Svg {...p}><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" /><path d="m16 6-4-4-4 4" /><path d="M12 2v13" /></Svg>
+);
+
 const useScript = (src) => {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState(null);
@@ -1080,9 +1280,21 @@ const RowActions = ({ onEdit, onDelete }) => (
   </span>
 );
 
+// Ligne cliquable : ouvre la transaction (clic, Entrée ou Espace)
+const clickRow = (open) => ({
+  role: 'button',
+  tabIndex: 0,
+  onClick: open,
+  onKeyDown: (e) => {
+    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); open(); }
+  },
+});
+// Bouton placé dans une ligne cliquable : n'ouvre pas la ligne
+const stopRow = (fn) => (e) => { if (e && e.stopPropagation) e.stopPropagation(); fn(e); };
+
 // Bouton trombone pour ouvrir la facture jointe
 const JustifButton = ({ onClick }) => (
-  <IconButton label="Voir la facture jointe" onClick={onClick} className="f-ibtn-xs no-touch-grow">
+  <IconButton label="Voir la facture jointe" onClick={stopRow(onClick)} className="f-ibtn-xs no-touch-grow">
     <Paperclip size={13} />
   </IconButton>
 );
@@ -1251,7 +1463,7 @@ const JustificatifViewer = ({ open, onClose, justificatif }) => {
 // FORMULAIRE TRANSACTION
 // ============================================================
 
-const TransactionForm = ({ initial, categories, onSave, onCancel, defaultDate, personnes = [], projets = [], acheteurs = [] }) => {
+const TransactionForm = ({ initial, categories, onSave, onCancel, onDelete, defaultDate, personnes = [], projets = [], acheteurs = [] }) => {
   const affaireCatIds = categories.filter(isAffaireCat).map(c => c.id);
   const participationCatIds = categories.filter(isParticipationCat).map(c => c.id);
   const [etalErreur, setEtalErreur] = useState(false);
@@ -1753,6 +1965,11 @@ const TransactionForm = ({ initial, categories, onSave, onCancel, defaultDate, p
       </Field>
 
       <div className="f-form-actions">
+        {onDelete && (
+          <Button variant="ghost" onClick={onDelete} className="f-del">
+            <Trash2 size={15} /> Supprimer
+          </Button>
+        )}
         <Button variant="secondary" onClick={onCancel}>Annuler</Button>
         <Button onClick={handleSubmit}>Enregistrer</Button>
       </div>
@@ -2127,7 +2344,7 @@ const ImportModal = ({ open, onClose, onImport, categories }) => {
 // VUES TEMPORELLES
 // ============================================================
 
-const TimeViews = ({ transactions, categories, isDark = false }) => {
+const TimeViews = ({ transactions, categories, isDark = false, onEdit }) => {
   const [period, setPeriod] = useState('month'); // weeks | month | quarter | year | all | custom
   const [customStart, setCustomStart] = useState(toISODate(addMonths(new Date(), -3)));
   const [customEnd, setCustomEnd] = useState(toISODate(new Date()));
@@ -2356,7 +2573,7 @@ const TimeViews = ({ transactions, categories, isDark = false }) => {
     ) : (
       <div className="flex flex-col">
         {items.map((t, idx) => (
-          <div key={t.id} className="f-row f-top">
+          <div key={t.id} className={`f-row f-top ${onEdit ? 'f-click' : ''}`} {...(onEdit ? clickRow(() => onEdit(t)) : {})}>
             <span className="f-num t-muted">{idx + 1}</span>
             <span className="flex flex-col min-w-0">
               <span className="truncate font-medium t-ink">{t.libelle}</span>
@@ -2941,7 +3158,7 @@ const CalendarView = ({ transactions, categories, onAddTx, onEdit, onDelete }) =
             ) : (
               <div className="flex flex-col -mx-5">
                 {selectedDay.txs.map(t => (
-                  <div key={t.id} className="f-row f-dayrow f-line">
+                  <div key={t.id} className="f-row f-dayrow f-line f-click" {...clickRow(() => { onEdit && onEdit(t); setSelectedIso(null); })}>
                     <span className="w-2.5 h-2.5 rounded-[3px]" style={{ background: stripeBackground(txColors(t)) }} />
                     <div className="min-w-0 flex flex-col gap-1">
                       <div className="flex items-center gap-1.5 flex-wrap min-w-0">
@@ -2955,10 +3172,6 @@ const CalendarView = ({ transactions, categories, onAddTx, onEdit, onDelete }) =
                     <span className={`f-num text-sm font-semibold ${t.type === 'revenu' ? 't-pos' : 't-ink'}`}>
                       {t.type === 'revenu' ? '+' : '−'}{formatEUR(Math.abs(t.montant))}
                     </span>
-                    <RowActions
-                      onEdit={() => { onEdit && onEdit(t); setSelectedIso(null); }}
-                      onDelete={() => { onDelete && onDelete(t.id); setSelectedIso(null); }}
-                    />
                   </div>
                 ))}
               </div>
@@ -3036,8 +3249,8 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
     : (isSociete(t) || isParticipation(t, participationCatIds))));
   const pending = reimbursables.filter(t => !regle(t));
   const completed = reimbursables.filter(t => regle(t));
-  // Note de frais / récapitulatif : uniquement les dépenses (jamais les participations)
-  const docItems = reimbursables.filter(t => !isPart(t));
+  // Note de frais / récapitulatif : dépenses et versements de participation
+  const docItems = reimbursables;
   const docPending = docItems.filter(t => !regle(t));
   const docCompleted = docItems.filter(t => regle(t));
 
@@ -3099,6 +3312,88 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
     return invoice.objet;
   })();
 
+  // Libellés du document selon la sélection (dépenses seules, ou avec participations)
+  const docTexts = () => {
+    const hasPart = selectedTxs.some(t => isPart(t));
+    const n = selectedTxs.length;
+    const paidOnly = selectedHasPaid && !selectedHasPending;
+    const mixed = selectedHasPaid && selectedHasPending;
+    return {
+      titre: paidOnly ? 'Récapitulatif' : L.docTitre,
+      compte: `${n} ${hasPart ? 'opération' : 'dépense'}${n > 1 ? 's' : ''}${mixed ? ' · mixte' : paidOnly ? (hasPart ? ' · déjà réglées' : ' · déjà remboursées') : ''}`,
+      totalLabel: paidOnly
+        ? (hasPart ? 'Total réglé' : 'Total remboursé')
+        : mixed
+          ? (hasPart ? 'Total (à régler + déjà réglé)' : 'Total (à rembourser + déjà remboursé)')
+          : (hasPart ? 'Total dû' : 'Total à rembourser'),
+      signature: paidOnly ? 'Document de classement / archivage' : 'Date et signature pour accord de remboursement',
+    };
+  };
+
+  // Mobile : document en PDF, à partager ou télécharger
+  const [pdfDoc, setPdfDoc] = useState({ status: 'idle', file: null, url: '', name: '' });
+  const resetPdf = () => setPdfDoc(prev => {
+    if (prev.url) { try { URL.revokeObjectURL(prev.url); } catch (e) { /* déjà libéré */ } }
+    return { status: 'idle', file: null, url: '', name: '' };
+  });
+  useEffect(() => { resetPdf(); }, [invoice, invoiceOpen]);
+  const canShareFile = (file) => {
+    try { return !!(file && navigator.canShare && navigator.share && navigator.canShare({ files: [file] })); } catch (e) { return false; }
+  };
+  const generatePdf = async () => {
+    if (selectedTxs.length === 0) return;
+    setPdfDoc(prev => ({ ...prev, status: 'working' }));
+    try {
+      await loadScriptOnce(PDFLIB_SRC);
+      const tx = docTexts();
+      const sorted = [...selectedTxs].sort((a, b) => a.date.localeCompare(b.date));
+      const bytes = await buildNotePdf({
+        titre: tx.titre,
+        objet: invoice.objet,
+        numero: invoice.numero || 'Note de frais',
+        dateEmission: new Date().toLocaleDateString('fr-FR', { day: '2-digit', month: 'long', year: 'numeric' }),
+        compte: tx.compte,
+        emetteur: { nom: invoice.emetteurNom, adresse: invoice.emetteurAdresse, email: invoice.emetteurEmail },
+        destinataire: { nom: invoice.destinataireNom, adresse: invoice.destinataireAdresse },
+        rows: sorted.map(t => ({
+          date: formatDateFR(t.date),
+          libelle: t.libelle,
+          notes: t.notes || '',
+          cats: getCatIds(t).map(id => getCatName(id)).join(', '),
+          montant: formatEUR(docAmt(t)),
+        })),
+        totalLabel: tx.totalLabel,
+        total: formatEUR(invoiceTotal),
+        signature: tx.signature,
+        annexes: sorted
+          .filter(t => t.justificatif && t.justificatif.mimeType && t.justificatif.mimeType.startsWith('image/') && t.justificatif.dataUrl)
+          .map(t => ({ libelle: t.libelle, date: formatDateFR(t.date), montant: formatEUR(docAmt(t)), dataUrl: t.justificatif.dataUrl })),
+      });
+      const name = `${(invoice.numero || 'note-de-frais').replace(/[\\/:*?"<>|]+/g, '-')}.pdf`;
+      const file = new File([bytes], name, { type: 'application/pdf' });
+      const url = URL.createObjectURL(file);
+      setPdfDoc({ status: 'ready', file, url, name });
+    } catch (err) {
+      console.warn('PDF impossible, bascule sur l’impression :', err);
+      setPdfDoc({ status: 'idle', file: null, url: '', name: '' });
+      printInvoice();
+    }
+  };
+  const sharePdf = async () => {
+    if (!pdfDoc.file) return;
+    try {
+      await navigator.share({ files: [pdfDoc.file], title: invoice.numero || 'Note de frais' });
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      const a = document.createElement('a');
+      a.href = pdfDoc.url;
+      a.download = pdfDoc.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+  };
+
   const openInvoice = () => {
     // À l'ouverture, on présélectionne les en attente (cas d'usage dominant)
     setInvoice(inv => ({
@@ -3112,6 +3407,13 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
 
   const generateInvoice = () => {
     if (selectedTxs.length === 0) return;
+    if (isTouchDevice()) { generatePdf(); return; }
+    printInvoice();
+  };
+
+  const printInvoice = () => {
+    if (selectedTxs.length === 0) return;
+    const docTx = docTexts();
 
     const escapeHtml = (str) => String(str)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -3268,13 +3570,13 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
 
   <div class="header">
     <div>
-      <h1>${selectedHasPaid && !selectedHasPending ? 'Récapitulatif' : escapeHtml(L.docTitre)}</h1>
+      <h1>${escapeHtml(docTx.titre)}</h1>
       <div style="color:#78716c;font-size:13px;">${escapeHtml(invoice.objet)}</div>
     </div>
     <div class="meta">
       <strong>${escapeHtml(invoice.numero)}</strong>
       Émise le ${today}<br>
-      ${selectedTxs.length} dépense${selectedTxs.length > 1 ? 's' : ''}${selectedHasPaid && selectedHasPending ? ' · mixte' : selectedHasPaid && !selectedHasPending ? ' · déjà remboursées' : ''}
+      ${escapeHtml(docTx.compte)}
     </div>
   </div>
 
@@ -3302,7 +3604,7 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
     <tbody>
       ${rows}
       <tr class="total-row">
-        <td colspan="4">${selectedHasPaid && !selectedHasPending ? 'Total remboursé' : selectedHasPending && selectedHasPaid ? 'Total (à rembourser + déjà remboursé)' : 'Total à rembourser'}</td>
+        <td colspan="4">${escapeHtml(docTx.totalLabel)}</td>
         <td>${formatEUR(invoiceTotal)}</td>
       </tr>
     </tbody>
@@ -3310,7 +3612,7 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
 
   <div class="signature">
     <div class="signature-block">Date et signature de l'émetteur</div>
-    <div class="signature-block">${selectedHasPaid && !selectedHasPending ? 'Document de classement / archivage' : 'Date et signature pour accord de remboursement'}</div>
+    <div class="signature-block">${escapeHtml(docTx.signature)}</div>
   </div>
 
   <div class="footer">
@@ -3521,10 +3823,10 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
                   </span>
                 </div>
                 {g.txs.map((t, i) => (
-                  <div key={t.id} className={`f-row f-entry ${i > 0 ? 'f-line' : ''}`}>
+                  <div key={t.id} className={`f-row f-entry f-click ${i > 0 ? 'f-line' : ''}`} {...clickRow(() => onEdit && onEdit(t))}>
                     <IconButton
                       label={regle(t) ? (isPart(t) ? 'Marquer comme non versée' : 'Annuler le remboursement') : (isPart(t) ? 'Marquer comme versée' : 'Marquer comme remboursé')}
-                      onClick={() => toggleRembourse(t)}
+                      onClick={stopRow(() => toggleRembourse(t))}
                       className="f-toggle-st"
                       style={{ color: regle(t) ? 'var(--pos)' : 'var(--muted)' }}
                     >
@@ -3564,7 +3866,6 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
                     <span className={`f-num text-right font-medium ${regle(t) ? 't-muted' : 't-ink'}`}>
                       {formatEUR(amt(t))}
                     </span>
-                    <RowActions onEdit={() => onEdit && onEdit(t)} onDelete={() => onDelete && onDelete(t.id)} />
                   </div>
                 ))}
               </div>
@@ -3609,9 +3910,20 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
         footer={
           <>
             <Button variant="secondary" onClick={() => setInvoiceOpen(false)}>Annuler</Button>
-            <Button onClick={generateInvoice} disabled={selectedTxs.length === 0}>
-              <FileText size={15} /> Générer le document
-            </Button>
+            {pdfDoc.status === 'ready' ? (
+              <>
+                <a className="f-btn" href={pdfDoc.url} download={pdfDoc.name} target="_blank" rel="noopener">
+                  <Download size={15} /> Télécharger
+                </a>
+                {canShareFile(pdfDoc.file) && (
+                  <Button onClick={sharePdf}><ShareIcon size={15} /> Partager</Button>
+                )}
+              </>
+            ) : (
+              <Button onClick={generateInvoice} disabled={selectedTxs.length === 0 || pdfDoc.status === 'working'}>
+                <FileText size={15} /> {pdfDoc.status === 'working' ? 'Préparation…' : 'Générer le document'}
+              </Button>
+            )}
           </>
         }
       >
@@ -3671,7 +3983,7 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
 
           <div className="flex flex-col gap-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="f-label">Dépenses à inclure</span>
+              <span className="f-label">Opérations à inclure</span>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Seg
                   label="Filtre"
@@ -3726,11 +4038,9 @@ const ReimbursableView = ({ transactions, categories, affaireCatIds = [], partic
 
           <div className="flex items-center justify-between gap-3 px-4 py-3.5 rounded-lg" style={{ border: '1px solid var(--line)', background: 'var(--surface-2)' }}>
             <span className="flex flex-col gap-0.5">
-              <span className="t-ink3">
-                {selectedHasPaid && !selectedHasPending ? 'Total remboursé' : selectedHasPending && selectedHasPaid ? 'Total à rembourser et déjà remboursé' : 'Total à rembourser'}
-              </span>
+              <span className="t-ink3">{docTexts().totalLabel}</span>
               <span className="flex flex-wrap items-center gap-x-2.5 text-xs t-muted f-num">
-                <span>{selectedTxs.length} dépense{selectedTxs.length > 1 ? 's' : ''}</span>
+                <span>{docTexts().compte.split(' · ')[0]}</span>
                 {withAnnexe > 0 && (
                   <span className="inline-flex items-center gap-1"><Paperclip size={11} /> {withAnnexe} facture{withAnnexe > 1 ? 's' : ''} en annexe</span>
                 )}
@@ -4079,11 +4389,11 @@ const AffairesView = ({ transactions, categories, affaireCatIds = [], projetsMet
                   const partiel = vente && !ok && dejaRecu(t) > 0;
                   const reduction = Number(t.reduction) > 0 ? Number(t.reduction) : 0;
                   return (
-                    <div key={t.id} className="f-row f-entry f-line">
+                    <div key={t.id} className="f-row f-entry f-line f-click" {...clickRow(() => onEdit && onEdit(t))}>
                       {vente && !gratuit ? (
                         <IconButton
                           label={ok ? 'Marquer comme non encaissé' : 'Marquer comme encaissé'}
-                          onClick={() => toggleEncaisse(t)}
+                          onClick={stopRow(() => toggleEncaisse(t))}
                           className="f-toggle-st"
                           style={{ color: ok ? 'var(--pos)' : 'var(--muted)' }}
                         >
@@ -4117,7 +4427,6 @@ const AffairesView = ({ transactions, categories, affaireCatIds = [], projetsMet
                       <span className={`f-num text-right font-medium ${vente ? 't-pos' : 't-ink'}`}>
                         {vente ? '+' : '−'}{formatEUR(abs(t))}
                       </span>
-                      <RowActions onEdit={() => onEdit && onEdit(t)} onDelete={() => onDelete && onDelete(t.id)} />
                     </div>
                   );
                 })}
@@ -4497,7 +4806,8 @@ const CategoriesView = ({ categories, transactions, onCategoriesChange, embedded
   const liste = (
     <>
       {visibles.map((c, i) => {
-        const count = transactions.filter(t => getCatIds(t).includes(c.id)).length;
+        // Nombre de transactions personnelles (les frais de société sont exclus)
+        const count = transactions.filter(t => !isSociete(t) && getCatIds(t).includes(c.id)).length;
         return (
           <div key={c.id} className={`flex items-center gap-3 min-h-[44px] py-1.5 ${i > 0 ? 'f-line' : ''}`}>
             {editing === c.id ? (
@@ -4731,7 +5041,7 @@ const TransactionsList = ({ transactions, categories, onEdit, onDelete }) => {
         ) : (
           <div>
             <div className="tx-row tx-head">
-              <span>Date</span><span>Libellé</span><span>Catégories</span><span className="text-right">Montant</span><span />
+              <span>Date</span><span>Libellé</span><span>Catégories</span><span className="text-right">Montant</span>
             </div>
             {groupes.map(g => (
               <div key={g.key}>
@@ -4744,7 +5054,7 @@ const TransactionsList = ({ transactions, categories, onEdit, onDelete }) => {
                   </span>
                 </div>
                 {g.txs.map((t, i) => (
-                  <div key={t.id} className={`f-row tx-row ${i > 0 ? 'f-line' : ''}`}>
+                  <div key={t.id} className={`f-row tx-row f-click ${i > 0 ? 'f-line' : ''}`} {...clickRow(() => onEdit(t))}>
                     <span className="tx-date f-num t-muted">{jourMoisCourt(t.date)}</span>
                     <span className="tx-lib flex items-center gap-1.5 flex-wrap min-w-0">
                       <span className="truncate font-medium t-ink">{t.libelle}</span>
@@ -4758,7 +5068,6 @@ const TransactionsList = ({ transactions, categories, onEdit, onDelete }) => {
                     <span className={`tx-amt f-num text-right font-medium ${t.type === 'revenu' ? 't-pos' : 't-ink'}`}>
                       {t.type === 'revenu' ? '+' : '−'}{formatEUR(Math.abs(t.montant))}
                     </span>
-                    <span className="tx-act"><RowActions onEdit={() => onEdit(t)} onDelete={() => onDelete(t.id)} /></span>
                   </div>
                 ))}
               </div>
@@ -5416,6 +5725,7 @@ html.dark .f-logo { box-shadow: 0 0 0 1px var(--line); }
   border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface); color: var(--ink); font-weight: 500; white-space: nowrap;
 }
 .f-toggle:hover { background: var(--hover); }
+@media (max-width: 479px) { .f-toggle { padding: 0 6px; } .f-toggle svg { display: none; } }
 .f-toggle.on, .f-toggle.on:hover { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 .f-chip {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border: 1px solid var(--line);
@@ -5440,6 +5750,10 @@ html.dark .f-logo { box-shadow: 0 0 0 1px var(--line); }
 .f-field:disabled { opacity: .45; }
 textarea.f-field { height: auto; padding: 8px 10px; line-height: 1.5; }
 .f-field-sm { height: 30px; padding: 0 8px; font-size: 12.5px; }
+/* Date : même gabarit que les autres champs (Safari iOS l'élargit sinon) */
+input[type="date"].f-field { -webkit-appearance: none; appearance: none; display: block; min-width: 0; max-width: 100%; text-align: left; }
+input[type="date"].f-field::-webkit-date-and-time-value { text-align: left; margin: 0; }
+input[type="date"].f-field::-webkit-calendar-picker-indicator { opacity: .55; cursor: pointer; }
 .f-select {
   appearance: none; -webkit-appearance: none; padding-right: 28px; text-overflow: ellipsis;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2378716c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
@@ -5507,20 +5821,26 @@ code.f-code { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; fon
 @media (max-width: 479px) { .f-barrow { grid-template-columns: minmax(0, 1fr) 72px 40px 84px; gap: 8px; } }
 
 /* Lignes de registre (Société, Créances, Affaires) */
-.f-entry { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto auto; align-items: center; column-gap: 10px; min-height: 56px; padding: 8px 12px; }
-@media (min-width: 640px) { .f-entry { grid-template-columns: 28px minmax(0, 1fr) auto 112px auto; column-gap: 12px; padding: 8px 16px; } }
+.f-entry { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; min-height: 56px; padding: 8px 12px; }
+@media (min-width: 640px) { .f-entry { grid-template-columns: 28px minmax(0, 1fr) auto 112px; column-gap: 12px; padding: 8px 16px; } }
+.f-click { cursor: pointer; -webkit-user-select: none; user-select: none; }
+.f-click:active { background: var(--hover); }
+.f-click:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
+a.f-btn { text-decoration: none; }
+.f-del { margin-right: auto; color: var(--neg); }
+.f-del:hover { color: var(--neg); }
 .f-buyer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; width: 100%; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; text-align: left; }
 .f-buyer:hover:not(:disabled), .f-buyer.on { background: var(--hover); }
 .f-buyer:disabled { cursor: default; }
 
 /* Transactions */
 .tx-row { display: grid; align-items: center; column-gap: 16px; row-gap: 2px; min-height: 46px; padding: 7px 16px;
-  grid-template-columns: 64px minmax(0, 1fr) minmax(0, 210px) 120px auto; grid-template-areas: "date lib cats amt act"; }
+  grid-template-columns: 64px minmax(0, 1fr) minmax(0, 210px) 120px; grid-template-areas: "date lib cats amt"; }
 .tx-head { min-height: 36px; background: var(--surface-2); font-size: 12px; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--line); }
-.tx-head > span:nth-child(1) { grid-area: date; } .tx-head > span:nth-child(2) { grid-area: lib; } .tx-head > span:nth-child(3) { grid-area: cats; } .tx-head > span:nth-child(4) { grid-area: amt; } .tx-head > span:nth-child(5) { grid-area: act; }
+.tx-head > span:nth-child(1) { grid-area: date; } .tx-head > span:nth-child(2) { grid-area: lib; } .tx-head > span:nth-child(3) { grid-area: cats; } .tx-head > span:nth-child(4) { grid-area: amt; }
 .tx-date { grid-area: date; } .tx-lib { grid-area: lib; } .tx-cats { grid-area: cats; } .tx-amt { grid-area: amt; } .tx-act { grid-area: act; }
 @media (max-width: 767px) {
-  .tx-row { column-gap: 10px; padding: 9px 12px; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "lib lib amt" "date cats act"; }
+  .tx-row { column-gap: 10px; padding: 9px 12px; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "lib lib amt" "date cats cats"; }
   .tx-head { display: none; }
   .tx-date, .tx-cats { font-size: 12px; }
 }
@@ -5559,7 +5879,7 @@ html, body { overscroll-behavior: none; -webkit-text-size-adjust: 100%; text-siz
 html[data-touch="1"], html[data-touch="1"] body, html[data-touch="1"] .f-app * { touch-action: pan-x pan-y; }
 html[data-touch="1"] .f-app * { -webkit-tap-highlight-color: transparent; }
 @media (min-width: 640px) { .f-top { grid-template-columns: 20px minmax(0, 1fr) auto 112px; } }
-.f-dayrow { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto auto; align-items: center; column-gap: 12px; padding: 10px 20px; }
+.f-dayrow { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; column-gap: 12px; padding: 10px 20px; }
 .f-pickrow { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; column-gap: 12px; padding: 10px 14px; cursor: pointer; }
 .f-doc-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 @media (min-width: 768px) { .f-doc-head { grid-template-columns: 200px minmax(0, 1fr); } }
@@ -5605,7 +5925,7 @@ html[data-touch="1"] .f-app * { -webkit-tap-highlight-color: transparent; }
 .f-modal-h { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 12px 12px 20px; border-bottom: 1px solid var(--line); }
 .f-modal-h h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
 .f-modal-h h3::first-letter { text-transform: uppercase; }
-.f-modal-b { padding: 20px; }
+.f-modal-b { padding: 20px; overflow-x: hidden; }
 .f-modal-f { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); background: var(--surface-2); }
 .f-form-actions {
   position: sticky; bottom: -20px; z-index: 2; display: flex; justify-content: flex-end; gap: 8px;
@@ -5654,6 +5974,7 @@ html[data-touch="1"] input[type="text"], html[data-touch="1"] input[type="number
 html[data-touch="1"] input[type="password"], html[data-touch="1"] input[type="date"], html[data-touch="1"] input[type="search"],
 html[data-touch="1"] select, html[data-touch="1"] textarea { font-size: 16px !important; }
 html[data-touch="1"] .f-field { height: auto; min-height: 42px; padding-top: 8px; padding-bottom: 8px; }
+html[data-touch="1"] input[type="date"].f-field { height: 42px; padding-top: 0; padding-bottom: 0; line-height: 40px; }
 html[data-touch="1"] .f-field-sm { min-height: 38px; }
 html[data-touch="1"] .fixed.inset-0.z-50 > .f-modal:not(.max-w-md) {
   margin: 0 !important; max-width: none !important; max-height: 100dvh !important; height: 100dvh !important;
@@ -6601,7 +6922,7 @@ function AppInner() {
             {/* Contenu */}
             <main className="f-main">
               <div className="max-w-[1180px] mx-auto">
-                {view === 'times' && <TimeViews transactions={visibleTransactions} categories={categories} isDark={isDark} />}
+                {view === 'times' && <TimeViews transactions={visibleTransactions} categories={categories} isDark={isDark} onEdit={startEdit} />}
                 {view === 'calendar' && <CalendarView transactions={visibleTransactions} categories={categories} onAddTx={(date) => { setEditingTx(null); setDefaultDate(date); setShowTxForm(true); }} onEdit={startEdit} onDelete={deleteTransaction} />}
                 {view === 'tx' && <TransactionsList transactions={visibleTransactions} categories={categories} onEdit={startEdit} onDelete={deleteTransaction} />}
                 {view === 'affaires' && <AffairesView transactions={transactions} categories={categories} affaireCatIds={affaireCatIds} projetsMeta={projetsMeta} onSetTauxMarge={setTauxMarge} onUpdate={updateTransaction} onEdit={startEdit} onDelete={deleteTransaction} onAdd={openAffaireForm} />}
@@ -6675,6 +6996,11 @@ function AppInner() {
               }
             }}
             onCancel={() => { setShowTxForm(false); setEditingTx(null); setDefaultDate(null); setPrefillTx(null); }}
+            onDelete={editingTx ? () => {
+              const id = editingTx.id;
+              setShowTxForm(false); setEditingTx(null); setDefaultDate(null); setPrefillTx(null);
+              deleteTransaction(id);
+            } : undefined}
           />
         </Modal>
 
