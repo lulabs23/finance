@@ -803,6 +803,11 @@ const buildNotePdf = async (d) => {
   return pdf.save();
 };
 
+// Icône « profil » (dessinée localement)
+const UserCircle = (p) => (
+  <Svg {...p}><circle cx="12" cy="12" r="10" /><circle cx="12" cy="10" r="3" /><path d="M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662" /></Svg>
+);
+
 // Icône « partager » (dessinée localement)
 const ShareIcon = (p) => (
   <Svg {...p}><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" /><path d="m16 6-4-4-4 4" /><path d="M12 2v13" /></Svg>
@@ -5298,7 +5303,7 @@ const Dashboard = ({ transactions, categories, allTransactions, societePending =
 // ============================================================
 
 const SettingsModal = ({
-  open, onClose,
+  open, onClose, mode = 'settings',
   gistToken, gistId, gistUser, isConnected, syncStatus, syncError, lastSyncAt, onConnect, onDisconnect, onForceSync,
   // Nouvelles props : préférences d'affichage et import/export
   themePref, onThemeChange,
@@ -5369,9 +5374,27 @@ const SettingsModal = ({
     : 'var(--m-ok)';
 
   return (
-    <Modal open={open} onClose={onClose} title="Paramètres" size="md">
+    <Modal open={open} onClose={onClose} title={mode === 'profile' ? 'Profil' : 'Paramètres'} size="md">
       <div className="flex flex-col gap-6">
 
+        {mode === 'profile' && (
+          <div className="f-profile">
+            <span className="f-avatar" aria-hidden="true">
+              {isConnected && gistUser ? gistUser.slice(0, 1).toUpperCase() : <UserCircle size={24} strokeWidth={1.6} />}
+            </span>
+            <span className="flex flex-col min-w-0 gap-0.5">
+              <span className="text-[15px] font-semibold t-ink truncate">{isConnected ? (gistUser || 'Compte GitHub') : 'Non connecté'}</span>
+              {isConnected && (
+                <span className="inline-flex items-center gap-1.5 text-xs f-num" style={{ color: syncStatus === 'error' ? 'var(--neg)' : 'var(--muted)' }}>
+                  <span className="w-[7px] h-[7px] rounded-full" style={{ background: synchroColor }} />
+                  {syncStatus === 'saving' || syncStatus === 'loading' || syncStatus === 'error' ? synchroLabel : `Synchronisé · ${synchroLabel}`}
+                </span>
+              )}
+            </span>
+          </div>
+        )}
+
+        {mode === 'settings' && (<>
         <section className="flex flex-col">
           <Titre>Apparence</Titre>
           <div className="f-box">
@@ -5403,6 +5426,9 @@ const SettingsModal = ({
         </section>
 
         <CategoriesView embedded categories={categories} transactions={allTransactions} onCategoriesChange={onCategoriesChange} />
+        </>)}
+
+        {mode === 'profile' && (<>
 
         <section className="flex flex-col">
           <Titre
@@ -5452,15 +5478,18 @@ const SettingsModal = ({
             </div>
           ) : (
             <div className="f-box">
-              <Ligne label="Compte">
-                <span className="truncate t-ink3">{gistUser || '—'}</span>
-              </Ligne>
-              <Ligne label="Dernière synchronisation">
-                <span className="inline-flex items-center gap-2 f-num" style={{ color: syncStatus === 'error' ? 'var(--neg)' : 'var(--ink-3)' }}>
-                  <span className="w-[7px] h-[7px] rounded-full" style={{ background: synchroColor }} />
-                  {synchroLabel}
-                </span>
-              </Ligne>
+              {gistId && (
+                <Ligne label="Gist">
+                  <a
+                    href={gistUser ? `https://gist.github.com/${gistUser}/${gistId}` : `https://gist.github.com/${gistId}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="f-mono text-[12.5px] t-ink3 underline underline-offset-2 hover:opacity-70"
+                  >
+                    {String(gistId).slice(0, 8)}
+                  </a>
+                </Ligne>
+              )}
               {syncError && <p className="text-xs t-neg py-2 f-ln">{syncError}</p>}
               <div className="f-ln flex items-center gap-1 min-h-[46px] -ml-2">
                 <Button
@@ -5481,7 +5510,7 @@ const SettingsModal = ({
         </section>
 
         <section className="flex flex-col">
-          <Titre action={<span className="text-xs f-num t-muted">{txCount} transactions</span>}>Données</Titre>
+          <Titre action={<span className="text-xs f-num t-muted">{txCount} transactions · {catCount} catégories</span>}>Données</Titre>
           <div className="f-box">
             <Ligne label="Importer mes données" icon={FolderOpen} onClick={onImportClick}>
               <ChevronRight size={15} className="t-faint" />
@@ -5491,6 +5520,7 @@ const SettingsModal = ({
             </Ligne>
           </div>
         </section>
+        </>)}
       </div>
     </Modal>
   );
@@ -5669,6 +5699,13 @@ html.dark .f-logo { box-shadow: 0 0 0 1px var(--line); }
   .f-main { padding: 16px max(16px, env(safe-area-inset-right, 0px)) calc(112px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); }
 }
 .f-ibtn-lg { width: 40px; height: 40px; border-radius: 10px; }
+.f-ibtn-dot { position: relative; }
+.f-ibtn-dot > .f-dot { position: absolute; top: 8px; right: 7px; box-shadow: 0 0 0 2px var(--bg); }
+.f-profile { display: flex; align-items: center; gap: 12px; }
+.f-avatar {
+  width: 46px; height: 46px; border-radius: 50%; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--primary); color: var(--on-primary); font-size: 18px; font-weight: 600;
+}
 .f-add { background: var(--primary); color: var(--on-primary); }
 .f-add:hover { background: var(--primary-h); color: var(--on-primary); }
 
@@ -6158,6 +6195,7 @@ function AppInner() {
   const [gistId, setGistId] = useState(() => readLS('finances_gist_id', ''));
   const [gistUser, setGistUser] = useState(() => readLS('finances_gist_user', ''));
   const [showSettings, setShowSettings] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
   const [syncStatus, setSyncStatus] = useState('idle'); // idle | loading | saving | saved | error
   const [syncError, setSyncError] = useState('');
   const [lastSyncAt, setLastSyncAt] = useState(null);
@@ -6880,7 +6918,7 @@ function AppInner() {
               {isGistConnected && (
                 <button
                   type="button"
-                  onClick={() => setShowSettings(true)}
+                  onClick={() => setShowProfile(true)}
                   title={syncTitle}
                   className="f-nav f-nav-sync no-touch-grow"
                 >
@@ -6889,6 +6927,10 @@ function AppInner() {
                   {syncTime && <span className="ct">{syncTime}</span>}
                 </button>
               )}
+              <button type="button" onClick={() => setShowProfile(true)} className="f-nav no-touch-grow">
+                <UserCircle size={16} strokeWidth={1.8} />
+                Profil
+              </button>
               <button type="button" onClick={() => setShowSettings(true)} className="f-nav no-touch-grow">
                 <SlidersHorizontal size={16} strokeWidth={1.8} />
                 Paramètres
@@ -6902,11 +6944,10 @@ function AppInner() {
               <LogoMark size={28} />
               <span className="text-[15px] font-semibold t-ink">Finances</span>
               <div className="ml-auto flex items-center gap-0.5">
-                {isGistConnected && (
-                  <IconButton label={syncTitle} onClick={() => setShowSettings(true)} className="f-ibtn-lg">
-                    {syncIcon(17)}
-                  </IconButton>
-                )}
+                <IconButton label={isGistConnected ? `Profil · ${syncTitle}` : 'Profil'} onClick={() => setShowProfile(true)} className="f-ibtn-lg f-ibtn-dot">
+                  <UserCircle size={19} strokeWidth={1.8} />
+                  {isGistConnected && <span className="f-dot" style={{ background: syncColor }} />}
+                </IconButton>
                 <IconButton label="Paramètres" onClick={() => setShowSettings(true)} className="f-ibtn-lg">
                   <SlidersHorizontal size={18} />
                 </IconButton>
@@ -7026,10 +7067,13 @@ function AppInner() {
           </p>
         </Modal>
 
-        {/* Modale Paramètres */}
+        {/* Modales Profil (compte, synchronisation, données) et Paramètres (apparence, catégories) */}
+        {[['profile', showProfile, () => setShowProfile(false)], ['settings', showSettings, () => setShowSettings(false)]].map(([mode, isOpen, close]) => (
         <SettingsModal
-          open={showSettings}
-          onClose={() => setShowSettings(false)}
+          key={mode}
+          mode={mode}
+          open={isOpen}
+          onClose={close}
           gistToken={gistToken}
           gistId={gistId}
           gistUser={gistUser}
@@ -7053,6 +7097,7 @@ function AppInner() {
           allTransactions={transactions}
           onCategoriesChange={setCategories}
         />
+        ))}
 
         {/* Modale import OCR */}
         <ImportModal
